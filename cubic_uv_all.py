@@ -1,207 +1,179 @@
+"""Cinema 4D 2026.4 | Script Manager | Automatic UV - Cubic.
+Maps all faces per editable mesh. Back up your scene before first use.
+Esc stops between objects. See the Python Console for details.
 """
-Cinema 4D 2025 - Script Manager script
-Applies the "Cubic" Automatic UV mapping to every polygon object in the scene,
-matching the exact result of using the Automatic UV panel manually.
-
-Usage:
-    1. Open Cinema 4D.
-    2. Extensions > Script Manager (or Shift+F1).
-    3. Paste this in, or File > Open... this .py file.
-    4. Adjust the CONFIG block below if needed.
-    5. Press "Execute".
-"""
-
+import math
+import time
 import c4d
 from c4d.modules import bodypaint
 
-
-# ----------------------------------------------------------------------
-# CONFIG - mirrors the "Automatic UV" panel (Cubic mode). Edit these to
-# match whatever you have set in the panel; they must match for the
-# script's result to match a manual click exactly.
-# ----------------------------------------------------------------------
-ONLY_SELECTED_OBJECTS = False   # True = only process currently selected objects
-UV_RESOLUTION = 1024            # Panel "Resolution" (used to convert Spacing px -> UV fraction)
-SPACING_PX = 2                  # Panel "Spacing (px)"
-ALLOW_STRETCH = 0.0             # Panel "Allow Stretch" -> OPTIMALMAPPING_AREAFAK
-PRESERVE_ORIENTATION = True     # Panel "Preserve Orientation" checkbox
-STRETCH_TO_FIT = False          # Panel "Stretch to Fit" checkbox
-TWO_D = False                   # Panel "2D" checkbox
-NEW_TEXTURE_VIEW_CMD = 170103   # "New Texture View" command ID
-# ----------------------------------------------------------------------
+ONLY_SELECTED_OBJECTS = False  # True includes descendants of selected objects
+MAX_POLYGONS = 150_000         # Per mesh. Set to 0 to disable this precaution.
+MAX_POINTS = 600_000           # Same for points, including unused points.
+UV_RESOLUTION = 1024
+SPACING_PX = 2
+ALLOW_STRETCH = 0.0
+PRESERVE_ORIENTATION = True
+STRETCH_TO_FIT = False
+TWO_D = False
 
 
-def get_all_objects(doc):
-    """Recursively collect every object in the document hierarchy."""
-    objs = []
-
-    def recurse(op):
-        while op:
-            objs.append(op)
-            recurse(op.GetDown())
-            op = op.GetNext()
-
-    recurse(doc.GetFirstObject())
-    return objs
-
-
-def build_uv_settings():
-    """Build the BaseContainer of mapping settings once, reused for every object."""
-    settings = c4d.BaseContainer()
-    settings[c4d.OPTIMALMAPPING_PRESERVEORIENTATION] = PRESERVE_ORIENTATION
-    settings[c4d.OPTIMALMAPPING_STRETCHTOFIT] = STRETCH_TO_FIT
-    settings[c4d.OPTIMALMAPPING_TWOD] = TWO_D
-    settings[c4d.OPTIMALMAPPING_AREAFAK] = ALLOW_STRETCH
-    settings[c4d.OPTIMALMAPPING_RELAXCOUNT] = 0
-    settings[c4d.OPTIMALMAPPING_SPACING] = SPACING_PX / float(UV_RESOLUTION)
-    return settings
+def objects(doc):
+    if ONLY_SELECTED_OBJECTS:
+        yield from doc.GetActiveObjects(c4d.GETACTIVEOBJECTFLAGS_CHILDREN)
+        return
+    node = doc.GetFirstObject()
+    while node:
+        yield node
+        child = node.GetDown()
+        if child:
+            node = child
+            continue
+        while node and not node.GetNext():
+            node = node.GetUp()
+        if node:
+            node = node.GetNext()
 
 
-def ensure_uv_edit_context(doc, seed_obj):
-    """Make sure the document is in a UV editing mode and a Texture View
-    is open, both required for GetActiveUVSet() to work.
-
-    GetActiveUVSet() needs an active polygon object (with a UVW tag) to
-    attach to, so `seed_obj` is selected first.
-    """
-    doc.SetActiveObject(seed_obj, c4d.SELECTION_NEW)
-    c4d.EventAdd()
-
-    if doc.GetMode() not in (c4d.Muvpoints, c4d.Muvpolygons):
-        doc.SetMode(c4d.Muvpolygons)
-
-    handle = bodypaint.GetActiveUVSet(doc, c4d.GETACTIVEUVSET_ALL)
-    if handle is None:
-        c4d.CallCommand(NEW_TEXTURE_VIEW_CMD)
-        c4d.EventAdd()
-        if c4d.API_VERSION >= 22000:
-            bodypaint.UpdateMeshUV(False)
-        handle = bodypaint.GetActiveUVSet(doc, c4d.GETACTIVEUVSET_ALL)
-
-    if handle is not None:
-        bodypaint.FreeActiveUVSet(handle)
-    return handle is not None
+def settings():
+    if UV_RESOLUTION <= 0 or not 0 <= SPACING_PX < UV_RESOLUTION:
+        raise ValueError("Check resolution and pixel spacing.")
+    bc = c4d.BaseContainer()
+    bc[c4d.OPTIMALMAPPING_PRESERVEORIENTATION] = PRESERVE_ORIENTATION
+    bc[c4d.OPTIMALMAPPING_STRETCHTOFIT] = STRETCH_TO_FIT
+    bc[c4d.OPTIMALMAPPING_TWOD] = TWO_D
+    bc[c4d.OPTIMALMAPPING_AREAFAK] = float(ALLOW_STRETCH)
+    bc[c4d.OPTIMALMAPPING_RELAXCOUNT] = 0
+    bc[c4d.OPTIMALMAPPING_SPACING] = SPACING_PX / float(UV_RESOLUTION)
+    return bc
 
 
-def apply_cubic_uv(doc, obj, settings):
-    """Apply Cubic Optimal Mapping to a single polygon object."""
-    doc.SetActiveObject(obj, c4d.SELECTION_NEW)
-    c4d.EventAdd()
-
-    handle = bodypaint.GetActiveUVSet(doc, c4d.GETACTIVEUVSET_ALL)
-    if handle is None:
-        print("  -> Could not get active UV set for '{}'".format(obj.GetName()))
-        return False
-
-    uvw = handle.GetUVW()
-    if uvw is None:
-        print("  -> Could not retrieve UVW data for '{}'".format(obj.GetName()))
-        bodypaint.FreeActiveUVSet(handle)
-        return False
-
-    try:
-        res = bodypaint.CallUVCommand(
-            handle.GetPoints(),
-            handle.GetPointCount(),
-            handle.GetPolys(),
-            handle.GetPolyCount(),
-            uvw,
-            handle.GetPolySel(),
-            handle.GetUVPointSel(),
-            obj,
-            handle.GetMode(),
-            c4d.UVCOMMAND_OPTIMALCUBICMAPPING,
-            settings,
-        )
-
-        if not res:
-            print("  -> CallUVCommand failed for '{}'".format(obj.GetName()))
-            return False
-
-        if not handle.SetUVWFromTextureView(uvw, True, True, True):
-            print("  -> Failed to write UVW back for '{}'".format(obj.GetName()))
-            return False
-
-        return True
-    finally:
-        bodypaint.FreeActiveUVSet(handle)
+def finite(v):
+    return math.isfinite(v.x) and math.isfinite(v.y) and math.isfinite(v.z)
 
 
-def ensure_uvw_tags(doc, polygon_objects):
-    """Ensure every object has a UVW tag before UV context is requested."""
-    for obj in polygon_objects:
-        uvw_tag = obj.GetTag(c4d.Tuvw)
-        if uvw_tag is None:
-            uvw_tag = c4d.UVWTag(obj.GetPolygonCount())
-            obj.InsertTag(uvw_tag)
-            doc.AddUndo(c4d.UNDOTYPE_NEW, uvw_tag)
-        else:
-            doc.AddUndo(c4d.UNDOTYPE_CHANGE, uvw_tag)
+def calculate(obj, bc):
+    n, m = obj.GetPolygonCount(), obj.GetPointCount()
+    if (MAX_POLYGONS and n > MAX_POLYGONS) or (MAX_POINTS and m > MAX_POINTS):
+        raise ValueError("over size limit ({} faces, {} points)".format(n, m))
+    tag = obj.GetTag(c4d.Tuvw)
+    if tag is not None:
+        if obj.GetTag(c4d.Tuvw, 1) is not None:
+            raise ValueError("multiple UVW tags, target ambiguous")
+        if tag.GetDataCount() != n:
+            raise ValueError("UVW count differs from polygon count")
+    pts, faces = obj.GetAllPoints(), obj.GetAllPolygons()
+    if len(pts) != m or len(faces) != n or not all(map(finite, pts)):
+        raise ValueError("invalid mesh data")
+    for i, f in enumerate(faces):
+        ids = (f.a, f.b, f.c) if f.c == f.d else (f.a, f.b, f.c, f.d)
+        if min(ids) < 0 or max(ids) >= m or len(set(ids)) != len(ids):
+            raise ValueError("invalid indices on face {}".format(i))
+        a, b, c, d = pts[f.a], pts[f.b], pts[f.c], pts[f.d]
+        normal = (c - a).Cross(d - b)
+        if not finite(normal) or normal.GetSquaredLength() == 0:
+            raise ValueError("degenerate face {}".format(i))
+
+    # Independent arrays and selections. No active UV set or texture window.
+    selected = c4d.BaseSelect()
+    selected.SelectAll(n - 1)
+    if selected.GetCount() != n:
+        raise RuntimeError("could not select all faces")
+    uv = [dict(a=c4d.Vector(), b=c4d.Vector(), c=c4d.Vector(), d=c4d.Vector())
+          for _ in range(n)]
+    if not bodypaint.CallUVCommand(pts, m, faces, n, uv, selected,
+                                   c4d.BaseSelect(), obj, c4d.Muvpolygons,
+                                   c4d.UVCOMMAND_OPTIMALCUBICMAPPING, bc):
+        raise ValueError("native Cubic command failed")
+    if len(uv) != n:
+        raise ValueError("incomplete UV result")
+    for i, row in enumerate(uv):
+        a, b, c, d = row["a"], row["b"], row["c"], row["d"]
+        if not all(map(finite, (a, b, c, d))):
+            raise ValueError("nonfinite UV on face {}".format(i))
+        end = c if faces[i].c == faces[i].d else d
+        if (c.x-a.x)*(end.y-b.y) == (c.y-a.y)*(end.x-b.x):
+            raise ValueError("collapsed UV on face {}".format(i))
+    return tag, uv
+
+
+def commit(doc, obj, tag, uv):
+    new = tag is None
+    if new:
+        tag = c4d.UVWTag(len(uv))
+    elif not doc.AddUndo(c4d.UNDOTYPE_CHANGE, tag):
+        raise RuntimeError("could not register UV undo")
+    for i, row in enumerate(uv):
+        tag.SetSlow(i, row["a"], row["b"], row["c"], row["d"])
+    if new:
+        obj.InsertTag(tag)
+        if not doc.AddUndo(c4d.UNDOTYPE_NEWOBJ, tag):
+            tag.Remove()
+            raise RuntimeError("could not register new tag undo")
+    tag.Message(c4d.MSG_UPDATE)
+    obj.Message(c4d.MSG_UPDATE)
+
+
+def escape():
+    state = c4d.BaseContainer()
+    return (c4d.gui.GetInputState(c4d.BFM_INPUT_KEYBOARD, c4d.KEY_ESC, state)
+            and state.GetInt32(c4d.BFM_INPUT_VALUE))
 
 
 def main():
     doc = c4d.documents.GetActiveDocument()
     if doc is None:
-        c4d.gui.MessageDialog("No active document.")
         return
-
-    if ONLY_SELECTED_OBJECTS:
-        candidates = doc.GetActiveObjects(c4d.GETACTIVEOBJECTFLAGS_CHILDREN)
-    else:
-        candidates = get_all_objects(doc)
-
-    polygon_objects = [obj for obj in candidates if obj.GetType() == c4d.Opolygon and obj.GetPolygonCount() > 0]
-
-    if not polygon_objects:
-        c4d.gui.MessageDialog("No eligible polygon objects found.")
+    bc = settings()
+    targets = [o for o in objects(doc)
+               if o.GetType() == c4d.Opolygon and o.GetPolygonCount()]
+    if not targets:
+        c4d.gui.MessageDialog("No editable polygon meshes found.")
         return
-
-    doc.StartUndo()
-    undo_open = True
-
+    c4d.StopAllThreads()
+    if not doc.StartUndo():
+        raise RuntimeError("Unable to start undo")
+    done = skipped = 0
+    reason = "Finished"
+    update = 0
     try:
-        ensure_uvw_tags(doc, polygon_objects)
-        c4d.EventAdd()
-
-        if not ensure_uv_edit_context(doc, polygon_objects[0]):
-            c4d.gui.MessageDialog(
-                "Could not initialize UV editing context. "
-                "Try manually opening a Texture View once, then re-run."
-            )
-            return
-
-        settings = build_uv_settings()  # built once, reused for every object
-
-        total = len(polygon_objects)
-        success_count = 0
-        fail_count = 0
-
-        c4d.StatusSetSpin()
-        for i, obj in enumerate(polygon_objects):
-            c4d.StatusSetBar(int((i / float(total)) * 100))
-            c4d.StatusSetText("Cubic UV mapping: {}".format(obj.GetName()))
-
-            if apply_cubic_uv(doc, obj, settings):
-                success_count += 1
-            else:
-                fail_count += 1
-
-        c4d.StatusClear()
-
-        doc.EndUndo()
-        undo_open = False
-        c4d.EventAdd()
-
-        print(
-            "Cubic UV mapping complete: {} succeeded, {} failed (of {} polygon objects)".format(
-                success_count, fail_count, total
-            )
-        )
-
+        for i, obj in enumerate(targets):
+            if escape():
+                reason = "Cancelled"
+                break
+            start = time.monotonic()
+            label = "[{}/{}] {} ({} faces)".format(
+                i+1, len(targets), obj.GetName(), obj.GetPolygonCount())
+            if start >= update:
+                c4d.StatusSetText("Cubic UV " + label)
+                c4d.StatusSetBar(100*i//len(targets))
+                update = start + 0.15
+            print(label)
+            try:
+                tag, uv = calculate(obj, bc)
+            except ValueError as exc:
+                print("Skipped:", exc)
+                skipped += 1
+                continue
+            commit(doc, obj, tag, uv)
+            del uv
+            done += 1
+            elapsed = time.monotonic() - start
+            if elapsed >= 1:
+                print("Mapping took {:.2f} seconds".format(elapsed))
+    except Exception:
+        reason = "Stopped on error. Use Undo to revert this run"
+        import traceback
+        traceback.print_exc()
     finally:
-        if undo_open:
-            doc.EndUndo()
-            c4d.EventAdd()
+        doc.EndUndo()
+        c4d.StatusClear()
+        c4d.EventAdd()
+    msg = "{}. Mapped {}, skipped {}, remaining {}.".format(
+        reason, done, skipped, len(targets)-done-skipped)
+    print(msg)
+    if skipped or reason != "Finished":
+        c4d.gui.MessageDialog(msg + "\nSee Python Console for details.")
 
 
 if __name__ == "__main__":
