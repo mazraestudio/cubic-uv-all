@@ -1,62 +1,65 @@
-<p align="center">
-  <img src="icons/cubic_uv_all_icon_128.png" width="96" alt="Cubic UV All icon">
-</p>
+# Cubic UV All
 
-<h1 align="center">Cubic UV All</h1>
+Apply Cinema 4D’s **Automatic UV → Cubic** mapping to every editable polygon mesh in a scene or just the objects you select. Each mesh gets its own UV layout. You can run the script without opening a Texture View or switching to UV editing mode.
 
-<p align="center">
-  A Cinema 4D Python script that batch-applies Cubic Automatic UV mapping to every polygon object in the scene.
-</p>
-
----
-
-## What it does
-
-Cinema 4D's **Automatic UV → Cubic** mapping is normally a one-object-at-a-time operation through the UV Manager panel. This script automates it across your entire scene in one click:
-
-- Recursively walks the whole object hierarchy (including children of nulls/groups)
-- Adds a UVW tag to any polygon object that doesn't already have one
-- Applies Cubic (Optimal Cubic Mapping) UVs to every polygon object
-- Shows live progress in the status bar
-- Wraps the entire operation in a single undo step
-
-## Requirements
-
-- Cinema 4D 2025 (uses the standard `c4d` / `c4d.modules.bodypaint` Python API, should also work on other recent versions)
+> **Before you run it**, save a copy of your scene. By default, the script processes the entire hierarchy, including objects inside groups and nulls. It replaces existing UVs on **every face** of each eligible mesh, even if you have only a few polygons selected.
 
 ## Installation
 
-1. Download [`cubic_uv_all.py`](cubic_uv_all.py) from this repo.
-2. In Cinema 4D, go to **Extensions → Script Manager**.
-3. **File → Open...** and select `cubic_uv_all.py`, or paste its contents directly into the editor.
+This version targets **Cinema 4D 2026.4** and uses its built-in Python and BodyPaint modules.
 
-## Usage
+1. Download [cubic_uv_all.py](https://github.com/mazraestudio/cubic-uv-all/blob/main/cubic_uv_all.py) from this repository.
+2. In Cinema 4D, open **Extensions → Script Manager**.
+3. Choose **File → Open** and select the downloaded Python file.
 
-1. Open the script in the Script Manager.
-2. (Optional) Adjust the `CONFIG` block at the top of the file to match your desired settings — see below.
-3. Press **Execute**.
-4. Check the console for a summary (`X succeeded, Y failed`).
+## First run
 
-## Configuration
+1. Select one editable mesh in the Object Manager.
+2. Set `ONLY_SELECTED_OBJECTS = True` near the top of the script. This includes children of selected objects, so selecting a null lets you process a whole group.
+3. Click **Execute**. Follow progress in the status bar and check the Python Console for the final counts.
+4. Inspect the UV layout. To process the entire scene, set `ONLY_SELECTED_OBJECTS = False` and run the script again.
 
-The top of the script has a config block that mirrors the **Automatic UV** panel exactly:
+Hold **Esc** to stop after the current mesh finishes. Completed changes stay in the scene. Use **Undo** once to revert the whole run.
 
-```python
-ONLY_SELECTED_OBJECTS = False   # True = only process currently selected objects
-UV_RESOLUTION = 1024            # Panel "Resolution" (used to convert Spacing px -> UV fraction)
-SPACING_PX = 2                  # Panel "Spacing (px)"
-ALLOW_STRETCH = 0.0             # Panel "Allow Stretch"
-PRESERVE_ORIENTATION = True     # Panel "Preserve Orientation" checkbox
-STRETCH_TO_FIT = False          # Panel "Stretch to Fit" checkbox
-TWO_D = False                   # Panel "2D" checkbox
+## Settings
+
+Edit these values at the top of the script. The script uses its own settings, so changing the Automatic UV panel does not change the script.
+
+| Setting | Default | Effect |
+| --- | --- | --- |
+| `ONLY_SELECTED_OBJECTS` | `False` | Set to `True` to process selected objects and their descendants. |
+| `MAX_POLYGONS` | `150_000` | Skip meshes with more than 150,000 polygons. |
+| `MAX_POINTS` | `600_000` | Skip meshes with more than 600,000 points, including unused points. |
+| `UV_RESOLUTION` | `1024` | Reference resolution for converting pixel spacing to UV units. |
+| `SPACING_PX` | `2` | Gap between UV islands in pixels at the reference resolution. |
+| `ALLOW_STRETCH` | `0.0` | Cubic mapping’s **Allow Stretch** value. |
+| `PRESERVE_ORIENTATION` | `True` | Enable **Preserve Orientation**. |
+| `STRETCH_TO_FIT` | `False` | Enable **Stretch to Fit** when set to `True`. |
+| `TWO_D` | `False` | Enable the **2D** option when set to `True`. |
+
+Both size limits apply **per mesh**. Set either limit to `0` to disable that check. Large meshes can take longer and use more memory, so try them individually before raising the limits for a whole scene.
+
+## Why was an object skipped?
+
+In the **Python Console**, look for `Skipped:`. The line immediately above it identifies the object. For example, this mesh exceeded the default polygon limit.
+
+```text
+[3/8] Cabinet (182000 faces)
+Skipped: over size limit (182000 faces, 92000 points)
 ```
 
-To match a manual result exactly, open the **UV Manager → Automatic UV** panel in Cinema 4D, note the values it's using for Cubic mode, and set these constants to match.
+| Console message | What to check |
+| --- | --- |
+| `over size limit` | Compare the reported counts with both size limits. Raise only the limit you need. |
+| `multiple UVW tags, target ambiguous` | The script cannot choose which UV set to replace. On a copy of the object, keep only the tag you want to remap. |
+| `UVW count differs from polygon count` | The UVW tag no longer matches the mesh. Inspect the tag and the mesh topology. |
+| `invalid mesh data`, `invalid indices`, or `degenerate face` | Check the mesh for invalid points or zero-area faces. Face indices start at zero. |
+| `native Cubic command failed`, `incomplete UV result`, `nonfinite UV`, or `collapsed UV` | Cinema 4D could not generate a usable layout. Inspect the reported face if listed, then try Cubic mapping manually on a copy of the mesh. |
 
-## How it works (for the curious)
+The script checks the mesh and the generated UVs before writing to the object. If a check fails, it leaves that mesh’s UVs untouched and moves on. If mapping succeeds, it updates the existing UVW tag or creates one if needed.
 
-UV commands in Cinema 4D's Python API don't go through the usual `SendModelingCommand()` pipeline — they require going through `c4d.modules.bodypaint.CallUVCommand()`, which needs an active UV set retrieved via `GetActiveUVSet()`. That in turn requires a Texture View to be open and the document to be in UV editing mode. The script handles all of this setup automatically.
+The summary counts only editable polygon objects with at least one face. **Skipped** counts meshes that failed a check. **Remaining** counts meshes left unfinished after cancellation or an unexpected error.
 
 ## License
 
-MIT — see [LICENSE](LICENSE).
+Released under the [MIT License](https://github.com/mazraestudio/cubic-uv-all/blob/main/LICENSE).
